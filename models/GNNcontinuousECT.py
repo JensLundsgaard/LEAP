@@ -5,10 +5,10 @@ from dect.nn import ECTConfig, ECTLayer
 
 from models.baseGraphModel import BaseGraphModel  # adjust to wherever BaseGraphModel lives
 
-# ---- clECT blackbox pieces: adjust these imports to wherever they live ----
-from models.clECT import lcECTLayer, get_k_bfs_subgraphs  # noqa
-from utils.utility import generate_uniform_directions  # noqa
-# ---------------------------------------------------------------------------
+from models.clECT import lcECTLayer, get_k_bfs_subgraphs  
+from dect.directions import generate_uniform_directions 
+
+from torch_geometric.nn.pool import global_mean_pool
 
 
 class GNNclECT(BaseGraphModel):
@@ -170,8 +170,15 @@ class GNNclECT(BaseGraphModel):
 
     # ------------------------------------------------------------------ forward
     def forward(
-        self, x, e_index, ptr=None, batch=None, subgraph_info=None, pos_enc=None, coords4ect=None, **kwargs
+        self, data, ptr=None, batch=None, subgraph_info=None, pos_enc=None, coords4ect=None, **kwargs
     ):
+        x = data.x
+        e_index = data.edge_index
+        if hasattr(data, "ptr"):
+            ptr = data.ptr
+        if hasattr(data, "batch"):
+            batch = data.batch
+
         # No-op unless pe_mode == "dect_input" (or base-class pos-enc is on in a non per-layer mode)
         x = self._common_initial_forward(
             x, e_index, coords4ect=coords4ect, ptr=ptr, batch=batch, subgraph_info=subgraph_info, pos_enc=pos_enc
@@ -191,10 +198,4 @@ class GNNclECT(BaseGraphModel):
         x = self.convs[-1](x, e_index)
         x = self.out_mlp(x)
 
-        if self.pool == "mean":
-            # BaseLineModel will global_add_pool; pre-dividing by graph size makes that a mean pool
-            if batch is None:
-                return x / x.shape[0]
-            counts = torch.bincount(batch).to(x.dtype)
-            x = x / counts[batch].unsqueeze(-1)
-        return x
+        return global_mean_pool(x, batch) # average pool
