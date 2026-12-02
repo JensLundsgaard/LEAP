@@ -151,7 +151,6 @@ class GNNclECT(BaseGraphModel):
         return self._rng
 
     def _bfs(self, x, e_index, ptr):
-        # original: min(k, smallest graph in the batch), computed via data.to_data_list() every forward
         if ptr is not None:
             k = min(self.bfs_k, int((ptr[1:] - ptr[:-1]).min()))
         else:
