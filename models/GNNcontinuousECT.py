@@ -1,229 +1,201 @@
 import torch
-from torch import nn
-from utils.continuous_delta_ect import compute_continuous_delta_ect_edges
-import torch_geometric
-# todo get direction init for learned directions
-from dect.directions import generate_uniform_directions
-from torch_geometric.nn import global_mean_pool
+import torch.nn as nn
+import torch_geometric.nn as pyg_nn
+from dect.nn import ECTConfig, ECTLayer
 
-import torch.nn.functional as F
+from models.baseGraphModel import BaseGraphModel  # adjust to wherever BaseGraphModel lives
 
-from utils.utility import ECTembedMethod, ECTtype, build_neigh_batch, maxL2_graph_norm
-
-@torch.no_grad() # no gradient is induced here, all operations are discrete
-def get_k_bfs_subgraphs(num_nodes, edge_index, k, rng=torch.Generator().manual_seed(42)):
-    """
-    num_nodes: int | obsvious;
-    edge_index: 2, E | obvious;
-    k: int| the output neighborhood size;
-
-    expectation: size(smallest_connected_component(V,E)) <= k | behavior is undefined if not
-
-    returns:
-        neighborhoods: num_nodes, K
-        subgraph_edges: list | len = num_nodes, each edge_index tensor index the respective tensor in neighborhoods
-    """
-
-    device = edge_index.device
-
-    self_loops = torch.arange(num_nodes, device=device)[None,:].repeat(2, 1)
-    adj_edges = torch.cat([edge_index, self_loops], dim=1)
-    values = torch.ones(adj_edges.size(1), device=device)
-    adj = torch.sparse_coo_tensor(adj_edges, values, (num_nodes, num_nodes)).coalesce()
-    visited = torch.eye(num_nodes, dtype=torch.bool, device=device)
-    # save distances, set dist to max distances for later topk
-    hop_dist = torch.full((num_nodes, num_nodes), k, dtype=torch.long, device=device)
-    hop_dist.fill_diagonal_(0)
-    frontier = visited.float()
-    for i in range(k):
-        reach = torch.sparse.mm(adj, frontier.t()).t() > 0
-        newly_reached = reach & ~visited
-        if not newly_reached.any():
-            break
-        hop_dist[newly_reached] = i+1
-        visited |= newly_reached
-        frontier = visited.float()
-    hop_dist = hop_dist.float() + torch.randn(size=hop_dist.shape, device=device, generator=rng) * 0.1
-
-    neighborhoods = torch.topk(hop_dist, k, dim=1, largest=False).indices # topk not being determistic is good, if we want to be truely random we can add a sufficently small random matrix to break ties randomly
-    # produce each mask
-    edge_mask = ((neighborhoods[: ,None, :] == edge_index[0][None, :, None]).any(dim=2) & (neighborhoods[:, None, :] == edge_index[1][None, :, None]).any(dim=2))
-    subgraph_edges = [edge_index[:, edge_mask[i]] for i in range(num_nodes)]
-
-    # new reindex so that each edge_index actually indexes it's nbh rather than the original [num_nodes]
-    # we can use a sparse tensor of neighborhoods to build an index, which we gather onto the edge index so that are e_indices index the right thing`
-    values = torch.arange(k, device=device)[None, :].expand(num_nodes, -1)
-    dim0_index = torch.arange(num_nodes, device=device)[:, None].expand(-1, k)
-    nbh_indices = torch.stack([dim0_index, neighborhoods],dim=-1).reshape(-1, 2).T
-    nbh_index_sparse = torch.sparse_coo_tensor(nbh_indices, values.flatten(), (num_nodes, num_nodes), device=device).coalesce().to_dense() # since spatial is already O(num_nodes**2) we can simply make this dense
-
-    subgraph_edges = [torch.gather(nbh_index_sparse[i][None,:].expand(2,-1),1,e_i) for i,e_i in enumerate(subgraph_edges)]
-
-    return neighborhoods, subgraph_edges
+# ---- clECT blackbox pieces: adjust these imports to wherever they live ----
+from models.clECT import lcECTLayer, get_k_bfs_subgraphs  # noqa
+from utils.utility import generate_uniform_directions  # noqa
+# ---------------------------------------------------------------------------
 
 
+class GNNclECT(BaseGraphModel):
 
+    PE_MODES = ("clect", "dect_layer", "dect_input", "none")
 
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        hidden_channels,
+        num_layers,
+        conv_name="GCNConv",
+        pe_mode="clect",
+        pool="add",
+        bfs_k=3,
+        legacy_pe_sharing=False,
+        **kwargs,
+    ):
+        if pe_mode not in self.PE_MODES:
+            raise ValueError(f"pe_mode must be one of {self.PE_MODES}, got {pe_mode!r}")
+        if pool not in ("add", "mean"):
+            raise ValueError("pool must be 'add' or 'mean'")
+        assert num_layers >= 2, "same assumption as the original GNNclECT"
+        per_layer = pe_mode in ("clect", "dect_layer")
 
+        # base class iterates ect_hops, so it must be a list
+        hops = kwargs.get("ect_hops", [1])
+        kwargs["ect_hops"] = [hops] if isinstance(hops, int) else list(hops)
+        kwargs.setdefault("ect_normalize_by_graph", False)
 
-class lcECTLayer(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super(lcECTLayer, self).__init__() # add pe size to num_layers???
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.mlp_project = nn.Sequential(nn.Linear(2, out_channels), nn.ReLU())
-        self.include_dir_mlp = nn.Linear(out_channels + in_channels, out_channels)
-        self.keys = nn.Linear(out_channels, out_channels)
-        self.queries = nn.Linear(out_channels, out_channels)
-        self.values = nn.Linear(out_channels, out_channels)
+        num_thetas = kwargs.pop("num_thetas", None)
+        pe_dim = None
+        if per_layer:
+            # original GNNclECT used `pos_enc_dim` as the width of the per-layer PE
+            pe_dim = kwargs.get("pos_enc_dim") or kwargs.get("ect_embed_dim")
+            if not pe_dim:
+                raise ValueError("per-layer PE modes need pos_enc_dim (or ect_embed_dim)")
+            kwargs["ect_embed_dim"] = pe_dim  # used by the dect projection layers
+            kwargs["use_pos_enc"] = False  # dataset PE not supported in per-layer modes (as in the original)
+            kwargs["use_ect"] = False  # we drive the ECT ourselves, base must not build its input-level one
+            init_dirs = kwargs.pop("ect_directions", None)
+            if num_thetas is None and init_dirs is not None:
+                num_thetas = init_dirs.shape[1]
+            if num_thetas is None:
+                raise ValueError("per-layer PE modes need num_thetas (or ect_directions)")
+        else:
+            kwargs["use_ect"] = pe_mode == "dect_input"
+            if pe_mode == "dect_input" and kwargs.get("ect_directions") is None:
+                raise ValueError("pe_mode='dect_input' needs ect_directions (same as the existing dect pipeline)")
 
-    def forward(self, x, v, e_index, bfs_index, subgraph_e_indices):
-        # x: num_nodes, D | ;
-        # v : D, num_dirs | ;
-        # e_index: 2, E | torch geometric;
-        # bfs_index: num_nodes, k |;
-        # subgraph_edge_indices: List[tensor] | for all subset in subgraph_edge_indices, subset.shape==2,E_subset, where E_subset <= E where the actual values index the positions of nodes in bfs_index
+        super().__init__(in_channels, out_channels, **kwargs)
 
-        # new x
-        bfs_batches = torch.arange(bfs_index.shape[0],device=bfs_index.device)[:, None].broadcast_to(bfs_index.shape)
-        bfs_batches_flat = bfs_batches.flatten() # num_nodes * k
-        bfs_index_flat = bfs_index.flatten()
+        self.pe_mode = pe_mode
+        self.pool = pool
+        self.bfs_k = bfs_k
+        self.pe_dim = pe_dim
+        self.num_layers = num_layers
+        self.hidden_channels = hidden_channels
+        self.conv_name = conv_name
+        self._rng = None
 
-        # need a partial injective function from [num_nodes]^2 \to [num_bfs_nodes], defined at (n_1, n_2) if n_2 in bfs_index[n_1]
-        bfs_index_to_all_bfs_node = torch.arange(bfs_index.shape[0] * bfs_index.shape[1],device=bfs_index.device).reshape(*bfs_index.shape) #bfs_index + bfs_batches * bfs_batches.shape[1] #
-        subgraph_tensors = [torch.gather(bfs_index_to_all_bfs_node[i][None, :].expand(2, -1), 1, subgraph_e_index) for i, subgraph_e_index in enumerate(subgraph_e_indices)]
-
-        bfs_e_index = torch.cat(subgraph_tensors, dim=1)
-
-        bfs_x = torch.gather(x, 0, bfs_index_flat[:, None].expand(-1, x.shape[1])) # bfs_x[i, j] = x[bfs_index[i][j]][j] # num_nodes * k, D
-
-        """Continuous delta ECT for graphs.
-        # TODO: at some point I may need to abandon the use of this and create my own continuous ECT function. For now I just want the proof of concept to work
-
-        Args:
-            x:          Node feature matrix [N, D].
-            edge_index: Edge index [2, E] in torch-geometric format.
-            v:          Direction matrix [D, num_dirs].
-            faces:      Optional face index tensor [3, F] for triangle meshes.
-            index:      Optional batch vector [N].
-            sort:       If True, sort nodes by ascending threshold per direction.
-
-        Returns:
-            [2, N_active, num_dirs] (single graph) or list of [2, N_b_active, num_dirs] (batch).
-            Row 0: filtration threshold (projection of the node)
-            Row 1: ECT delta (delta = #vertices - #edges + #faces attributed to this node)
-            Nodes with delta == 0 in all directions are masked out.
-        """
-
-
-        list_ect_reps = compute_continuous_delta_ect_edges(bfs_x, bfs_e_index, v, index=bfs_batches_flat)
-
-        # add F.pad below # TODO: remove F.pad and make padding work with function
-        N_active_sizes = torch.tensor([ect_reps.shape[1] for ect_reps in list_ect_reps], device = bfs_x.device)
-
-        max_dim = N_active_sizes.max().item()
-        mask = N_active_sizes[:, None] < torch.arange(max_dim, device=N_active_sizes.device)[None, :] # B, N_padded
-        padded_list_ect_reps = [F.pad(ect_reps, (0,0, 0,max_dim-ect_reps.shape[1], 0,0), mode="constant", value=0.0) for ect_reps in list_ect_reps]
-
-        padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0)
-        # then we need to turn (num_nodes, 2, N_padded_active, num_dirs) into num_nodes, out_channels
-        padded_ect_reps = padded_ect_reps.movedim(1,3)
-        padded_ect_reps = padded_ect_reps.movedim(1,2)
-        tokens = self.mlp_project(padded_ect_reps)
-
-
-        # TODO: move this out at some point
-        mask_attended = F.scaled_dot_product_attention(self.queries(tokens), self.keys(tokens), self.values(tokens), attn_mask=mask[:,None,:,None] & mask[:, None, None, :]) # num_nodes,N_padded, num_dirs, out_channels
-        x_pe = (mask_attended * mask[:,None,:,None]).exp().sum(dim=2).log() # num_nodes, num_dirs, out_channels
-
-        x_pe_dirs = torch.cat([x_pe, v.movedim(0,1)[None,:,:].expand(x_pe.shape[0],-1,-1)], dim=-1)
-
-        x_pe_dir_aware = self.include_dir_mlp(x_pe_dirs) # num_nodes, num_dirs, out_channels
-
-        x_pe = x_pe_dir_aware.exp().sum(dim=1).log()
-
-        return x_pe
-
-
-
-class GNNclECT(nn.Module):
-    """
-    For now this module descends from nn.Module, but I may generalize the BaseGraphModel to work with clECT
-    This class will be able to use various different underlying MPNN's and multiple different methods for summarizing local neighborhoods with continuous ECT encodings (Blaser et al.)
-    I have modified the BaseLineModel to also accept this model. It will work with the rest of the pipeline, and should be as easy as changing one argument to train_gcn, which will
-    I will try to take a look at the other wrapper since I'm still not sure what the whole flow of information, for now I am just trying to make a proof of concept work
-    - Jens Lundsgaard
-    """
-    def __init__(self, in_channels, out_channels, hidden_channels, num_layers, conv_name="GCNConv", **kwargs):
-
-        super(GNNclECT, self).__init__() # add pe size to num_layers???
-        for arg, val in kwargs.items():
-            setattr(self, arg, val)
+        feat_dim = hidden_channels - pe_dim if per_layer else hidden_channels
+        assert feat_dim > 0, "hidden_channels must be > pe_dim"
 
         if conv_name == "GCNConv":
-            Conv = torch_geometric.nn.GCNConv
+            Conv = pyg_nn.GCNConv
         elif conv_name == "GATConv":
-            Conv = torch_geometric.nn.GATConv
-        elif conv_name == "GINConv": # not implemented yet
-            Conv = lambda in_size, out_size : torch_geometric.nn.GINConv(nn.Sequential(nn.Linear(in_size, out_size),nn.ReLU()))
+            Conv = pyg_nn.GATConv
+        elif conv_name == "GINConv":
+            Conv = lambda i, o: pyg_nn.GINConv(nn.Sequential(nn.Linear(i, o), nn.ReLU()))
         else:
             raise ValueError("select valid GNN")
 
-        self.conv_name = conv_name
-        self.convs = nn.ModuleList()
-        self.mlp_in = nn.Sequential(nn.Linear(in_channels, hidden_channels - self.pos_enc_dim), nn.ReLU()) # project
+        # Module creation order matches the original (so seeded init is comparable)
+        self.mlp_in = nn.Sequential(nn.Linear(self.num_feat_1st_layer, feat_dim), nn.ReLU())
 
-        # Graph Conv Layers
-        self.convs.append(Conv(hidden_channels, hidden_channels - self.pos_enc_dim))
-        for _ in range(num_layers - 2):
-            self.convs.append(Conv(hidden_channels, hidden_channels - self.pos_enc_dim))
+        self.convs = nn.ModuleList([Conv(hidden_channels, feat_dim) for _ in range(num_layers - 1)])
         self.convs.append(Conv(hidden_channels, out_channels))
 
         self.mlps = nn.ModuleList()
-        if self.conv_name != "GINConv": # gin conv already has an MlP
-            for _ in range(num_layers-1):
+        for _ in range(num_layers - 1):
+            if conv_name != "GINConv":
                 self.mlps.append(nn.Sequential(nn.Linear(hidden_channels, hidden_channels), nn.ReLU()))
-        else:
-            for _ in range(num_layers-1):
+            else:
                 self.mlps.append(nn.Identity())
 
+        if per_layer:
+            # Original built num_layers-1 encoders but used num_layers PE sites, so the last
+            # encoder was applied twice with shared weights. Default here: one encoder per site.
+            n_pe = num_layers - 1 if legacy_pe_sharing else num_layers
+            self._pe_slots = [min(i, n_pe - 1) for i in range(num_layers)]
+            self.num_thetas = num_thetas
 
-        self.mlps.append(nn.Identity())
+            v = torch.as_tensor(
+                generate_uniform_directions(num_thetas=num_thetas, d=feat_dim, seed=42, device="cpu"),
+                dtype=torch.float32,
+            ).detach().clone()
 
-        self.pe_encoders = nn.ModuleList()
-        for _ in range(num_layers-1):
-            self.pe_encoders.append(lcECTLayer(hidden_channels-self.pos_enc_dim, self.pos_enc_dim))
+            if pe_mode == "clect":
+                self.pe_encoders = nn.ModuleList([lcECTLayer(feat_dim, pe_dim) for _ in range(n_pe)])
+                # shared across layers, as in the original; buffer so .to(device)/state_dict work
+                if self.learn_directions:
+                    self.v = nn.Parameter(v)
+                else:
+                    self.register_buffer("v", v)
+            else:  # dect_layer
+                assert len(self.ect_hops) == 1, "dect_layer supports one neighborhood size per layer"
+                if v.shape == (num_thetas, feat_dim) and v.shape != (feat_dim, num_thetas):
+                    v = v.T.contiguous()  # dect expects (d, num_thetas)
+                if v.shape != (feat_dim, num_thetas):
+                    raise ValueError(f"directions must be ({feat_dim}, {num_thetas}), got {tuple(v.shape)}")
+                self.ect_directions = v  # read by base-class _build_ect_embed_layer
+                cfg = ECTConfig(
+                    ect_type=self.ect_type,
+                    resolution=self.ect_resolution,
+                    scale=self.ect_scale,
+                    radius=self.ect_radius,
+                    normalized=self.ect_normalize_after,
+                    fixed=not self.learn_directions,
+                )
+                self.pe_ect_layers = nn.ModuleList([ECTLayer(cfg, v=v.clone()) for _ in range(n_pe)])
+                self.pe_embed_layers = nn.ModuleList([self._build_ect_embed_layer() for _ in range(n_pe)])
 
-        self.out_mlp = nn.Sequential(nn.Linear(out_channels, out_channels), nn.ReLU(), nn.Linear(out_channels, out_channels)) # classify
+        self.out_mlp = nn.Sequential(
+            nn.Linear(out_channels, out_channels),
+            nn.ReLU(),
+            nn.Linear(out_channels, out_channels),
+        )
 
-        self.num_layers = num_layers
-        self.v = torch.tensor(generate_uniform_directions(
-            num_thetas=self.num_thetas,
-            d=hidden_channels - self.pos_enc_dim,
-            seed=42, device="cuda"
-        ), requires_grad=self.learn_directions)
-        if self.learn_directions:
-            self.v = nn.Parameter(self.v)
-        self.k = 3
-        self.rng = torch.Generator(device="cuda").manual_seed(42)
-        self.out_channels = out_channels
+        self._print(
+            f"GNNclECT(pe_mode={pe_mode}, pool={pool}): {num_layers} layers, hidden {hidden_channels}, "
+            f"pe_dim {pe_dim}, first-layer in {self.num_feat_1st_layer}"
+        )
 
-    def forward(self, data, **kwargs):
-        x, e_index = data.x, data.edge_index
-        bfs_e_index, subgraphs = get_k_bfs_subgraphs(x.shape[0], e_index, min(self.k, *[d.x.shape[0] for d in data.to_data_list()]), rng=self.rng) # this could also happen in the dataloader for efficiency for now it can stay though
+    # ------------------------------------------------------------------ helpers
+    def _get_rng(self, device):
+        if self._rng is None or self._rng.device != device:
+            self._rng = torch.Generator(device=device).manual_seed(42)
+        return self._rng
+
+    def _bfs(self, x, e_index, ptr):
+        # original: min(k, smallest graph in the batch), computed via data.to_data_list() every forward
+        if ptr is not None:
+            k = min(self.bfs_k, int((ptr[1:] - ptr[:-1]).min()))
+        else:
+            k = min(self.bfs_k, x.shape[0])
+        return get_k_bfs_subgraphs(x.shape[0], e_index, k, rng=self._get_rng(x.device))
+
+    def _pe(self, i, x, e_index, ptr, batch, subgraph_info, bfs):
+        s = self._pe_slots[i]
+        if self.pe_mode == "clect":
+            bfs_e_index, subgraphs = bfs
+            return self.pe_encoders[s](x, self.v, e_index, bfs_e_index, subgraphs)
+        layer = self.pe_ect_layers[s]
+        feats = self._compute_lect_batch_wise(
+            x, e_index, ptr, ect_layer=[layer], batch=batch, subgraph_info=subgraph_info
+        )
+        return self.pe_embed_layers[s](feats[0], directions=layer.v)
+
+    # ------------------------------------------------------------------ forward
+    def forward(
+        self, x, e_index, ptr=None, batch=None, subgraph_info=None, pos_enc=None, coords4ect=None, **kwargs
+    ):
+        # No-op unless pe_mode == "dect_input" (or base-class pos-enc is on in a non per-layer mode)
+        x = self._common_initial_forward(
+            x, e_index, coords4ect=coords4ect, ptr=ptr, batch=batch, subgraph_info=subgraph_info, pos_enc=pos_enc
+        )
+        per_layer = self.pe_mode in ("clect", "dect_layer")
+        bfs = self._bfs(x, e_index, ptr) if self.pe_mode == "clect" else None
+
         x = self.mlp_in(x)
-
-        for i in range(self.num_layers -1):
-            x_pe = self.pe_encoders[i](x, self.v, e_index, bfs_e_index, subgraphs)
-            x = torch.cat([x, x_pe], dim=-1)
+        for i in range(self.num_layers - 1):
+            if per_layer:
+                x = torch.cat([x, self._pe(i, x, e_index, ptr, batch, subgraph_info, bfs)], dim=-1)
             x = self.mlps[i](x)
             x = self.convs[i](x, e_index)
 
-        x_pe = self.pe_encoders[-1](x, self.v, e_index, bfs_e_index, subgraphs)
-        x = torch.cat([x, x_pe], dim=-1)
+        if per_layer:
+            x = torch.cat([x, self._pe(self.num_layers - 1, x, e_index, ptr, batch, subgraph_info, bfs)], dim=-1)
         x = self.convs[-1](x, e_index)
         x = self.out_mlp(x)
 
-        return global_mean_pool(x, data.batch)
-
-
+        if self.pool == "mean":
+            # BaseLineModel will global_add_pool; pre-dividing by graph size makes that a mean pool
+            if batch is None:
+                return x / x.shape[0]
+            counts = torch.bincount(batch).to(x.dtype)
+            x = x / counts[batch].unsqueeze(-1)
+        return x
