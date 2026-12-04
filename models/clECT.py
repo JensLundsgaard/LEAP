@@ -122,7 +122,7 @@ class lcECTLayer(nn.Module):
         N_active_sizes = torch.tensor([ect_reps.shape[1] for ect_reps in list_ect_reps], device = bfs_x.device)
 
         max_dim = N_active_sizes.max().item()
-        mask = N_active_sizes[:, None] < torch.arange(max_dim, device=N_active_sizes.device)[None, :] # B, N_padded
+        mask = N_active_sizes[:, None] > torch.arange(max_dim, device=N_active_sizes.device)[None, :] # B, N_padded
         padded_list_ect_reps = [F.pad(ect_reps, (0,0, 0,max_dim-ect_reps.shape[1], 0,0), mode="constant", value=0.0) for ect_reps in list_ect_reps]
 
         padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0)
@@ -134,7 +134,7 @@ class lcECTLayer(nn.Module):
 
         # TODO: move this out at some point
         mask_attended = F.scaled_dot_product_attention(self.queries(tokens), self.keys(tokens), self.values(tokens), attn_mask=mask[:,None,:,None] & mask[:, None, None, :]) # num_nodes,N_padded, num_dirs, out_channels
-        x_pe = (mask_attended * mask[:,None,:,None]).exp().sum(dim=2).log() # num_nodes, num_dirs, out_channels
+        x_pe = (mask_attended.exp() * mask[:,None,:,None]).sum(dim=2).clamp(min=1e-6).log() # num_nodes, num_dirs, out_channels
 
         x_pe_dirs = torch.cat([x_pe, v.movedim(0,1)[None,:,:].expand(x_pe.shape[0],-1,-1)], dim=-1)
 
