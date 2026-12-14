@@ -104,12 +104,15 @@ class GNNclECT(BaseGraphModel):
             self.num_thetas = num_thetas
 
             v = torch.as_tensor(
-                generate_uniform_directions(num_thetas=num_thetas, d=feat_dim, seed=42, device="cpu"),
+                generate_uniform_directions(num_thetas=num_thetas, d=2, seed=42, device="cpu"),
                 dtype=torch.float32,
             ).detach().clone()
 
             if pe_mode == "clect":
-                self.pe_encoders = nn.ModuleList([lcECTLayer(feat_dim, pe_dim) for _ in range(n_pe)])
+
+                self.pe_down = nn.ModuleList([nn.Linear(feat_dim, 2) for _ in range(n_pe)])
+                self.pe_encoders = nn.ModuleList([lcECTLayer(2, pe_dim) for _ in range(n_pe)])
+
                 # shared across layers, as in the original; buffer so .to(device)/state_dict work
                 if self.learn_directions:
                     self.v = nn.Parameter(v)
