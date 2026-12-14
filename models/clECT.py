@@ -15,10 +15,15 @@ def masked_lse(x, mask, t, dim=1):
     x: d_1, d_2, ... d_n
     mask: d_1, ..., d_{n-1}
     """
+
+    assert not (x.isnan() | (x == float("-inf"))).any(), f"x must not contain -inf or nan: {(x == float('-inf')).sum().item()}, {x.isnan().sum().item()}, of {x.numel()}:{x.shape} elements"
     m = mask.unsqueeze(-1)
     z = (x / t).masked_fill(~m, float("-inf"))
+
     n = m.sum(dim).clamp(min=1).to(x.dtype)
-    return t * (torch.logsumexp(z, dim) - n.log())
+    out = t * (torch.logsumexp(z, dim) - n.log())
+    assert not (out.isnan() | (out == float("-inf"))).any(), f"out must not contain -inf or nan: {(out == float('-inf')).sum().item()}, {out.isnan().sum().item()}, of {out.numel()}:{out.shape} elements"
+    return out
 
 
 
@@ -70,7 +75,7 @@ def get_k_bfs_subgraphs(num_nodes, edge_index, k, rng=torch.Generator().manual_s
     nbh_index_sparse = torch.sparse_coo_tensor(nbh_indices, values.flatten(), (num_nodes, num_nodes), device=device).coalesce().to_dense() # since spatial is already O(num_nodes**2) we can simply make this dense
 
     subgraph_edges = [torch.gather(nbh_index_sparse[i][None,:].expand(2,-1),1,e_i) for i,e_i in enumerate(subgraph_edges)]
-
+    print(neighborhoods)
     return neighborhoods, subgraph_edges
 
 
@@ -92,8 +97,9 @@ class lcECTLayer(nn.Module):
         self.ln2 = nn.ModuleList([nn.LayerNorm((out_channels,)) for _ in range(num_tf_layers)])
         self.tf_mlp = nn.ModuleList([nn.Linear(out_channels, out_channels) for _ in range(num_tf_layers)])
         self.num_tf_layers = num_tf_layers
-        
-        self.conv = nn.ModuleList([nn.Conv1d(out_channels, out_channels, 3, padding=0) for _ in range(num_conv_layers)]) # padding = 0 for our circular padding trick
+
+        self.conv = nn.ModuleList([nn.Conv1d(out_channels, out_channels, 3, padding="valid") for _ in range(num_conv_layers)]) # padding = 0 for our circular padding trick
+        self.bn = nn.ModuleList([nn.BatchNorm1d(out_channels) for _ in range(num_conv_layers)]) # padding = 0 for our circular padding trick
         self.num_conv_layers= num_conv_layers
         self.lse_temp1 = nn.Parameter(torch.tensor(1.0))
         self.lse_temp2 = nn.Parameter(torch.tensor(1.0))
@@ -145,14 +151,16 @@ class lcECTLayer(nn.Module):
 
         max_dim = N_active_sizes.max().item()
         mask = torch.arange(max_dim, device=N_active_sizes.device)[None, :] < N_active_sizes[:, None] # B, N_padded
+        assert not (~mask).all(dim=1).any()
         padded_list_ect_reps = [F.pad(ect_reps, (0,0, 0,max_dim-ect_reps.shape[1], 0,0), mode="constant", value=0.0) for ect_reps in list_ect_reps]
 
-        padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0) # num_nodes, 
+        padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0) # num_nodes,
         # then we need to turn (num_nodes, 2, N_padded_active, num_dirs) into num_nodes, out_channels
         padded_ect_reps = padded_ect_reps.movedim(1,3) # num_nodes, N_padded, num_dirs, 2
         padded_ect_reps = padded_ect_reps.movedim(1,2) # num_nodes, num_dirs, N_padded, num_dirs, 2
         tokens = self.mlp_project(padded_ect_reps)
 
+        assert not tokens.isnan().any(), "x_pe pre trasnformer is nan; this is a new error"
 
         for i in range(self.num_tf_layers):
         # TODO: move this out at some point
@@ -160,20 +168,29 @@ class lcECTLayer(nn.Module):
             tokens = tokens + F.scaled_dot_product_attention(self.queries[i](scaled_tokens), self.keys[i](scaled_tokens), self.values[i](scaled_tokens), attn_mask=mask[:,None,:,None] & mask[:, None, None, :]) # num_nodes, num_dirs, n_padded, out_channels
             tokens = tokens + self.tf_mlp[i](F.relu(self.ln2[i](tokens)))
 
+        assert not tokens.isnan().any(), "x_pe post transformer is nan"
 
-        x_pe = masked_lse(tokens, mask[:,None,:,None], F.softplus(self.lse_temp1) + 1e-8, dim=2) # num_nodes, num_dirs, out_channels
+        x_pe = masked_lse(tokens, mask[:,None,:], F.softplus(self.lse_temp1) + 1e-6, dim=2) # num_nodes, num_dirs, out_channels
 
         x_pe = x_pe.movedim(2,1)  # num_nodes, out_channels, num_dirs # for 1d conv
+
+        assert not x_pe.isnan().any(), "x_pe pre circ padding lse1 is nan"
+
         for i in range(self.num_conv_layers):
-            circ_padded = torch.cat([x_pe[:,:,-1:], x_pe, x_pe[:,:,:1], dim=2) # B, C, width+2| padding=0 reduces final dim to og width
+            x_pe = self.bn[i](x_pe)
+            circ_padded = torch.cat([x_pe[:,:,-1:], x_pe, x_pe[:,:,:1]], dim=2) # B, C, width+2| padding=0 reduces final dim to og width
+            print((circ_padded == float("-inf")).any())
             x_pe = F.relu(x_pe + self.conv[i](circ_padded))
 
-        x_pe = masked_lse(x_pe, torch.ones(*x_pe.shape[:2], dtype=torch.bool, device=x_pe.device), F.softplus(self.lse_temp2) + 1e-8, dim=2) # num_nodes, out_channels
+        assert not x_pe.isnan().any(), "x_pe pre lse2 is nan"
+
+        x_pe = masked_lse(x_pe, torch.ones(*x_pe.shape[:-1], dtype=torch.bool, device=x_pe.device), F.softplus(self.lse_temp2) + 1e-6, dim=2) # num_nodes, out_channels
 
         x_pe = self.out_mlp(x_pe)
-        
-        return x_pe
 
+        assert not x_pe.isnan().any(), "final x_pe is nan"
+
+        return x_pe
 
 
 

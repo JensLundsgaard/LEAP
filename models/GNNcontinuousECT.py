@@ -1,3 +1,4 @@
+
 import torch
 import torch.nn as nn
 import torch_geometric.nn as pyg_nn
@@ -5,8 +6,8 @@ from dect.nn import ECTConfig, ECTLayer
 
 from models.baseGraphModel import BaseGraphModel  # adjust to wherever BaseGraphModel lives
 
-from models.clECT import lcECTLayer, get_k_bfs_subgraphs  
-from dect.directions import generate_uniform_directions 
+from models.clECT import lcECTLayer, get_k_bfs_subgraphs
+from dect.directions import generate_uniform_directions
 
 from torch_geometric.nn.pool import global_max_pool
 
@@ -24,7 +25,7 @@ class GNNclECT(BaseGraphModel):
         conv_name="GCNConv",
         pe_mode="clect",
         pool="add",
-        bfs_k=3,
+        bfs_k=4,
         legacy_pe_sharing=False,
         **kwargs,
     ):
@@ -161,7 +162,9 @@ class GNNclECT(BaseGraphModel):
         s = self._pe_slots[i]
         if self.pe_mode == "clect":
             bfs_e_index, subgraphs = bfs
+            x = self.pe_down[s](x)
             return self.pe_encoders[s](x, self.v, e_index, bfs_e_index, subgraphs)
+
         layer = self.pe_ect_layers[s]
         feats = self._compute_lect_batch_wise(
             x, e_index, ptr, ect_layer=[layer], batch=batch, subgraph_info=subgraph_info
@@ -189,8 +192,7 @@ class GNNclECT(BaseGraphModel):
         x = self.mlp_in(x)
         for i in range(self.num_layers - 1):
             if per_layer:
-                pe_2d = self.pe_down[i](x)
-                x = torch.cat([x, self._pe(i, pe_2d, e_index, ptr, batch, subgraph_info, bfs)], dim=-1)
+                x = torch.cat([x, self._pe(i, x, e_index, ptr, batch, subgraph_info, bfs)], dim=-1)
             x = self.mlps[i](x)
             x = self.convs[i](x, e_index)
 
@@ -199,4 +201,5 @@ class GNNclECT(BaseGraphModel):
         x = self.convs[-1](x, e_index)
         x = self.out_mlp(x)
 
-        return global_max_pool(x, batch) # average pool
+        return global_max_pool(x, batch) # pool
+
