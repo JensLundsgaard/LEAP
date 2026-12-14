@@ -11,6 +11,10 @@ import torch.nn.functional as F
 from utils.utility import ECTembedMethod, ECTtype, build_neigh_batch, maxL2_graph_norm
 
 def masked_lse(x, mask, t, dim=1):
+    """
+    x: d_1, d_2, ... d_n
+    mask: d_1, ..., d_{n-1}
+    """
     m = mask.unsqueeze(-1)
     z = (x / t).masked_fill(~m, float("-inf"))
     n = m.sum(dim).clamp(min=1).to(x.dtype)
@@ -93,6 +97,7 @@ class lcECTLayer(nn.Module):
         self.num_conv_layers= num_conv_layers
         self.lse_temp1 = nn.Parameter(torch.tensor(1.0))
         self.lse_temp2 = nn.Parameter(torch.tensor(1.0))
+        self.out_mlp = nn.Sequential(nn.Linear(out_channels, out_channels), nn.ReLU(), nn.Linear(out_channels, out_channels))
 
     def forward(self, x, v, e_index, bfs_index, subgraph_e_indices):
         # x: num_nodes, D | ;
@@ -156,14 +161,16 @@ class lcECTLayer(nn.Module):
             tokens = tokens + self.tf_mlp[i](F.relu(self.ln2[i](tokens)))
 
 
-        x_pe = masked_lse(tokens, mask[:,None,:,None], F.softplus(self.lse_temp1) + 1e-8, dim=1) # num_nodes, num_dirs, out_channels
+        x_pe = masked_lse(tokens, mask[:,None,:,None], F.softplus(self.lse_temp1) + 1e-8, dim=2) # num_nodes, num_dirs, out_channels
 
         x_pe = x_pe.movedim(2,1)  # num_nodes, out_channels, num_dirs # for 1d conv
         for i in range(self.num_conv_layers):
-            circ_padded = torch.cat([x_pe[:,:,-1:], x_pe, x_pe[:,:,:1], dim=2) # B, C, width+2
+            circ_padded = torch.cat([x_pe[:,:,-1:], x_pe, x_pe[:,:,:1], dim=2) # B, C, width+2| padding=0 reduces final dim to og width
             x_pe = F.relu(x_pe + self.conv[i](circ_padded))
 
-        x_pe = masked_lse(x_pe, mask)
+        x_pe = masked_lse(x_pe, torch.ones(*x_pe.shape[:2], dtype=torch.bool, device=x_pe.device), F.softplus(self.lse_temp2) + 1e-8, dim=2) # num_nodes, out_channels
+
+        x_pe = self.out_mlp(x_pe)
         
         return x_pe
 
