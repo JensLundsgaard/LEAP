@@ -8,7 +8,7 @@ from models.baseGraphModel import BaseGraphModel  # adjust to wherever BaseGraph
 from models.clECT import lcECTLayer, get_k_bfs_subgraphs  
 from dect.directions import generate_uniform_directions 
 
-from torch_geometric.nn.pool import global_mean_pool
+from torch_geometric.nn.pool import global_max_pool
 
 
 class GNNclECT(BaseGraphModel):
@@ -114,16 +114,13 @@ class GNNclECT(BaseGraphModel):
                 self.pe_encoders = nn.ModuleList([lcECTLayer(2, pe_dim) for _ in range(n_pe)])
 
                 # shared across layers, as in the original; buffer so .to(device)/state_dict work
-                if self.learn_directions:
-                    self.v = nn.Parameter(v)
-                else:
-                    self.register_buffer("v", v)
+                self.register_buffer("v", v)
             else:  # dect_layer
                 assert len(self.ect_hops) == 1, "dect_layer supports one neighborhood size per layer"
-                if v.shape == (num_thetas, feat_dim) and v.shape != (feat_dim, num_thetas):
+                if v.shape == (num_thetas, 2) and v.shape != (2, num_thetas):
                     v = v.T.contiguous()  # dect expects (d, num_thetas)
-                if v.shape != (feat_dim, num_thetas):
-                    raise ValueError(f"directions must be ({feat_dim}, {num_thetas}), got {tuple(v.shape)}")
+                if v.shape != (2, num_thetas):
+                    raise ValueError(f"directions must be (2, {num_thetas}), got {tuple(v.shape)}")
                 self.ect_directions = v  # read by base-class _build_ect_embed_layer
                 cfg = ECTConfig(
                     ect_type=self.ect_type,
@@ -192,7 +189,8 @@ class GNNclECT(BaseGraphModel):
         x = self.mlp_in(x)
         for i in range(self.num_layers - 1):
             if per_layer:
-                x = torch.cat([x, self._pe(i, x, e_index, ptr, batch, subgraph_info, bfs)], dim=-1)
+                pe_2d = self.pe_down[i](x)
+                x = torch.cat([x, self._pe(i, pe_2d, e_index, ptr, batch, subgraph_info, bfs)], dim=-1)
             x = self.mlps[i](x)
             x = self.convs[i](x, e_index)
 
@@ -201,4 +199,4 @@ class GNNclECT(BaseGraphModel):
         x = self.convs[-1](x, e_index)
         x = self.out_mlp(x)
 
-        return global_mean_pool(x, batch) # average pool
+        return global_max_pool(x, batch) # average pool

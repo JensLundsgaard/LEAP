@@ -10,6 +10,14 @@ import torch.nn.functional as F
 
 from utils.utility import ECTembedMethod, ECTtype, build_neigh_batch, maxL2_graph_norm
 
+def masked_lse(x, mask, t, dim=1):
+    m = mask.unsqueeze(-1)
+    z = (x / t).masked_fill(~m, float("-inf"))
+    n = m.sum(dim).clamp(min=1).to(x.dtype)
+    return t * (torch.logsumexp(z, dim) - n.log())
+
+
+
 @torch.no_grad() # no gradient is induced here, all operations are discrete
 def get_k_bfs_subgraphs(num_nodes, edge_index, k, rng=torch.Generator().manual_seed(42)):
     """
@@ -67,15 +75,24 @@ def get_k_bfs_subgraphs(num_nodes, edge_index, k, rng=torch.Generator().manual_s
 
 
 class lcECTLayer(nn.Module):
-    def __init__(self, in_channels, out_channels):
+    def __init__(self, in_channels, out_channels, num_tf_layers=2, num_conv_layers=2):
         super(lcECTLayer, self).__init__() # add pe size to num_layers???
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.mlp_project = nn.Sequential(nn.Linear(2, out_channels), nn.ReLU())
         self.include_dir_mlp = nn.Linear(out_channels + in_channels, out_channels)
-        self.keys = nn.Linear(out_channels, out_channels)
-        self.queries = nn.Linear(out_channels, out_channels)
-        self.values = nn.Linear(out_channels, out_channels)
+        self.keys = nn.ModuleList([nn.Linear(out_channels, out_channels) for _ in range(num_tf_layers)])
+        self.queries = nn.ModuleList([nn.Linear(out_channels, out_channels) for _ in range(num_tf_layers)])
+        self.values = nn.ModuleList([nn.Linear(out_channels, out_channels) for _ in range(num_tf_layers)])
+        self.ln1 = nn.ModuleList([nn.LayerNorm((out_channels,)) for _ in range(num_tf_layers)])
+        self.ln2 = nn.ModuleList([nn.LayerNorm((out_channels,)) for _ in range(num_tf_layers)])
+        self.tf_mlp = nn.ModuleList([nn.Linear(out_channels, out_channels) for _ in range(num_tf_layers)])
+        self.num_tf_layers = num_tf_layers
+        
+        self.conv = nn.ModuleList([nn.Conv1d(out_channels, out_channels, 3, padding=0) for _ in range(num_conv_layers)]) # padding = 0 for our circular padding trick
+        self.num_conv_layers= num_conv_layers
+        self.lse_temp1 = nn.Parameter(torch.tensor(1.0))
+        self.lse_temp2 = nn.Parameter(torch.tensor(1.0))
 
     def forward(self, x, v, e_index, bfs_index, subgraph_e_indices):
         # x: num_nodes, D | ;
@@ -122,26 +139,32 @@ class lcECTLayer(nn.Module):
         N_active_sizes = torch.tensor([ect_reps.shape[1] for ect_reps in list_ect_reps], device = bfs_x.device)
 
         max_dim = N_active_sizes.max().item()
-        mask = N_active_sizes[:, None] > torch.arange(max_dim, device=N_active_sizes.device)[None, :] # B, N_padded
+        mask = torch.arange(max_dim, device=N_active_sizes.device)[None, :] < N_active_sizes[:, None] # B, N_padded
         padded_list_ect_reps = [F.pad(ect_reps, (0,0, 0,max_dim-ect_reps.shape[1], 0,0), mode="constant", value=0.0) for ect_reps in list_ect_reps]
 
-        padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0)
+        padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0) # num_nodes, 
         # then we need to turn (num_nodes, 2, N_padded_active, num_dirs) into num_nodes, out_channels
-        padded_ect_reps = padded_ect_reps.movedim(1,3)
-        padded_ect_reps = padded_ect_reps.movedim(1,2)
+        padded_ect_reps = padded_ect_reps.movedim(1,3) # num_nodes, N_padded, num_dirs, 2
+        padded_ect_reps = padded_ect_reps.movedim(1,2) # num_nodes, num_dirs, N_padded, num_dirs, 2
         tokens = self.mlp_project(padded_ect_reps)
 
 
+        for i in range(self.num_tf_layers):
         # TODO: move this out at some point
-        mask_attended = F.scaled_dot_product_attention(self.queries(tokens), self.keys(tokens), self.values(tokens), attn_mask=mask[:,None,:,None] & mask[:, None, None, :]) # num_nodes,N_padded, num_dirs, out_channels
-        x_pe = (mask_attended.exp() * mask[:,None,:,None]).sum(dim=2).clamp(min=1e-6).log() # num_nodes, num_dirs, out_channels
+            scaled_tokens = self.ln1[i](tokens)
+            tokens = tokens + F.scaled_dot_product_attention(self.queries[i](scaled_tokens), self.keys[i](scaled_tokens), self.values[i](scaled_tokens), attn_mask=mask[:,None,:,None] & mask[:, None, None, :]) # num_nodes, num_dirs, n_padded, out_channels
+            tokens = tokens + self.tf_mlp[i](F.relu(self.ln2[i](tokens)))
 
-        x_pe_dirs = torch.cat([x_pe, v.movedim(0,1)[None,:,:].expand(x_pe.shape[0],-1,-1)], dim=-1)
 
-        x_pe_dir_aware = self.include_dir_mlp(x_pe_dirs) # num_nodes, num_dirs, out_channels
+        x_pe = masked_lse(tokens, mask[:,None,:,None], F.softplus(self.lse_temp1) + 1e-8, dim=1) # num_nodes, num_dirs, out_channels
 
-        x_pe = x_pe_dir_aware.exp().sum(dim=1).log()
+        x_pe = x_pe.movedim(2,1)  # num_nodes, out_channels, num_dirs # for 1d conv
+        for i in range(self.num_conv_layers):
+            circ_padded = torch.cat([x_pe[:,:,-1:], x_pe, x_pe[:,:,:1], dim=2) # B, C, width+2
+            x_pe = F.relu(x_pe + self.conv[i](circ_padded))
 
+        x_pe = masked_lse(x_pe, mask)
+        
         return x_pe
 
 
