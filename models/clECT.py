@@ -19,6 +19,7 @@ def masked_lse(x, mask, t, dim=1):
     assert not (x.isnan() | (x == float("-inf"))).any(), f"x must not contain -inf or nan: {(x == float('-inf')).sum().item()}, {x.isnan().sum().item()}, of {x.numel()}:{x.shape} elements"
     m = mask.unsqueeze(-1)
     z = (x / t).masked_fill(~m, float("-inf"))
+    z = z.masked_fill((z == float("-inf")).all(dim=dim,keepdim=True), 0)
 
     n = m.sum(dim).clamp(min=1).to(x.dtype)
     out = t * (torch.logsumexp(z, dim) - n.log())
@@ -75,7 +76,6 @@ def get_k_bfs_subgraphs(num_nodes, edge_index, k, rng=torch.Generator().manual_s
     nbh_index_sparse = torch.sparse_coo_tensor(nbh_indices, values.flatten(), (num_nodes, num_nodes), device=device).coalesce().to_dense() # since spatial is already O(num_nodes**2) we can simply make this dense
 
     subgraph_edges = [torch.gather(nbh_index_sparse[i][None,:].expand(2,-1),1,e_i) for i,e_i in enumerate(subgraph_edges)]
-    print(neighborhoods)
     return neighborhoods, subgraph_edges
 
 
@@ -124,7 +124,6 @@ class lcECTLayer(nn.Module):
         bfs_e_index = torch.cat(subgraph_tensors, dim=1)
 
         bfs_x = torch.gather(x, 0, bfs_index_flat[:, None].expand(-1, x.shape[1])) # bfs_x[i, j] = x[bfs_index[i][j]][j] # num_nodes * k, D
-
         """Continuous delta ECT for graphs.
         # TODO: at some point I may need to abandon the use of this and create my own continuous ECT function. For now I just want the proof of concept to work
 
@@ -151,7 +150,7 @@ class lcECTLayer(nn.Module):
 
         max_dim = N_active_sizes.max().item()
         mask = torch.arange(max_dim, device=N_active_sizes.device)[None, :] < N_active_sizes[:, None] # B, N_padded
-        assert not (~mask).all(dim=1).any()
+
         padded_list_ect_reps = [F.pad(ect_reps, (0,0, 0,max_dim-ect_reps.shape[1], 0,0), mode="constant", value=0.0) for ect_reps in list_ect_reps]
 
         padded_ect_reps = torch.stack(padded_list_ect_reps, dim=0) # num_nodes,
@@ -179,7 +178,6 @@ class lcECTLayer(nn.Module):
         for i in range(self.num_conv_layers):
             x_pe = self.bn[i](x_pe)
             circ_padded = torch.cat([x_pe[:,:,-1:], x_pe, x_pe[:,:,:1]], dim=2) # B, C, width+2| padding=0 reduces final dim to og width
-            print((circ_padded == float("-inf")).any())
             x_pe = F.relu(x_pe + self.conv[i](circ_padded))
 
         assert not x_pe.isnan().any(), "x_pe pre lse2 is nan"
@@ -191,6 +189,4 @@ class lcECTLayer(nn.Module):
         assert not x_pe.isnan().any(), "final x_pe is nan"
 
         return x_pe
-
-
 
