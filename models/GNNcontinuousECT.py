@@ -9,7 +9,7 @@ from models.baseGraphModel import BaseGraphModel  # adjust to wherever BaseGraph
 from models.clECT import lcECTLayer, get_k_bfs_subgraphs
 from dect.directions import generate_uniform_directions
 
-from torch_geometric.nn.pool import global_max_pool
+from torch_geometric.nn.pool import global_add_pool
 
 
 class GNNclECT(BaseGraphModel):
@@ -162,6 +162,7 @@ class GNNclECT(BaseGraphModel):
         s = self._pe_slots[i]
         if self.pe_mode == "clect":
             bfs_e_index, subgraphs = bfs
+            # TODO fix this
             x = self.pe_down[s](x)
             return self.pe_encoders[s](x, self.v, e_index, bfs_e_index, subgraphs)
 
@@ -201,5 +202,5 @@ class GNNclECT(BaseGraphModel):
         x = self.convs[-1](x, e_index)
         x = self.out_mlp(x)
 
-        return global_max_pool(x, batch) # pool
+        return global_add_pool(x, batch) # pool
 

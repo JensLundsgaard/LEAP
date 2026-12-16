@@ -113,6 +113,37 @@ def build_neigh_batch(x, e_index, ptr, subgraph_info=None, hops=1):
 
     return Batch.from_data_list(all_subgraphs)
 
+def build_bfs_batch(x, e_index, ptr, subgraph_info=None, k=16, generator=None):
+    if subgraph_info:
+        data = [
+            Data(x=x[info["subset"] + ptr[g]], edge_index=info["edge_index"])
+            for g, infos in enumerate(subgraph_info[k])
+            for info in infos
+        ]
+        return Batch.from_data_list(data)
+ 
+    device = e_index.device
+    subsets, edges = [], []
+    offset = 0  # position in the output node list
+    for start, end in zip(ptr[:-1].tolist(), ptr[1:].tolist()):
+        in_graph = (e_index[0] >= start) & (e_index[0] < end)
+        nbrs, sub_edges, _ = get_k_bfs_subgraphs(
+            end - start, e_index[:, in_graph] - start, k, generator
+        )
+        subsets.append(nbrs.flatten() + start)
+        edges.append(sub_edges + offset)
+        offset += nbrs.numel()
+ 
+    subset = torch.cat(subsets)
+    num_subgraphs = subset.numel() // k
+    return Batch(
+        x=x[subset],
+        edge_index=torch.cat(edges, dim=1),
+        batch=torch.arange(num_subgraphs, device=device).repeat_interleave(k),
+        ptr=torch.arange(num_subgraphs + 1, device=device) * k,
+    )
+
+
 
 def ect_wrapper(
     x: torch.Tensor,

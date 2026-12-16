@@ -14,6 +14,7 @@ class Config:
     fold: int = 3
     seed: int = 42
     model_name: str = 'GCN' # GCN | NoMP | GCNwithLECTallSteps
+    use_bfs_neighborhoods: bool=False
 
     hidden_dim: Optional[int] = 32 # Only for GNN not for transformer arch
     num_layers: Optional[int] = 5 # Only for GNN not for transformer arch

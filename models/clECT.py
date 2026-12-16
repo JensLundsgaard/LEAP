@@ -124,6 +124,8 @@ class lcECTLayer(nn.Module):
         bfs_e_index = torch.cat(subgraph_tensors, dim=1)
 
         bfs_x = torch.gather(x, 0, bfs_index_flat[:, None].expand(-1, x.shape[1])) # bfs_x[i, j] = x[bfs_index[i][j]][j] # num_nodes * k, D
+
+        bfs_x = maxL2_graph_norm(bfs, bfs_index_flat) # norm out each graph 
         """Continuous delta ECT for graphs.
         # TODO: at some point I may need to abandon the use of this and create my own continuous ECT function. For now I just want the proof of concept to work
 

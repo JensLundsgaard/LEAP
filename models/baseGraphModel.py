@@ -12,6 +12,7 @@ from models.ECTProjections import (
     SetTransformer,
 )
 from utils.utility import ECTembedMethod, ECTtype, build_neigh_batch, maxL2_graph_norm
+from utils.stat_utils import RunningStats
 
 
 class BaseGraphModel(nn.Module, ABC):
@@ -51,6 +52,8 @@ class BaseGraphModel(nn.Module, ABC):
         # Originally set the number of features for the first layer to in_channels
         # This may change depending on the configuration (i.e. increase if l-ECT or pe is concatenated)
         self.num_feat_1st_layer = self.in_channels
+
+        self.degree_stats = RunningStats() # keep track of graph degrees
 
         # Set all the attributes passed as kwargs
         for attr, value in kwargs.items():
@@ -178,9 +181,18 @@ class BaseGraphModel(nn.Module, ABC):
         ect_features = []
         for i in range(len(self.ect_hops)):
             ect_hops = self.ect_hops[i]
-            neigh_batch = build_neigh_batch(
-                x, e_index, ptr, kwargs.get("subgraph_info"), ect_hops
-            ).to(x.device)
+            if not self.use_bfs: 
+                neigh_batch = build_neigh_batch(
+                    x, e_index, ptr, kwargs.get("subgraph_info"), ect_hops
+                ).to(x.device) 
+                degrees = torch.bincount(neigh_batch.batch) 
+                assert x.shape[0] == degrees.shape[0]
+                for deg in degrees.tolist():
+                    self.degrees_stats.push(deg) # or change RunningStats.push(degrees.numpy()) # keep track of degrees
+            else:
+                neigh_batch = build_bfs_batch(
+                    x, e_index, ptr, kwargs.get("subgraph_info"), ect_hops # ect_hops = k
+                ).to(x.device)
             if self.ect_normalize_before:
                 neigh_batch.x = maxL2_graph_norm(neigh_batch.x, neigh_batch.batch)
 

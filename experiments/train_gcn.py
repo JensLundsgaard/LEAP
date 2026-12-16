@@ -85,7 +85,6 @@ def training_pipeline(**kwargs):
         num_classes=dataset.num_classes,
         ect_directions=ect_directions,
         regression=dataset.is_regression,
-
         **params_dict,
     )
 
@@ -235,6 +234,8 @@ def training_pipeline(**kwargs):
     if "num_embed_feat" in params_dict:
         del params_dict["num_embed_feat"]
 
+    print(f"{model.degree_stats.mean} \\pm {model.degree_stats.std_dev}")
+
     return params_dict
 
 
@@ -252,6 +253,12 @@ def training_pipeline(**kwargs):
     type=int,
     default=Config.ect_hops,
     help="List of hops for the neighborhood in l-ECT (e.g., --ect-hops 1 --ect-hops 2)",
+)
+@click.option(
+    "--use-bfs",
+    type=bool,
+    default=Config.use_bfs,
+    help="whether to pick neighborhoods by 1-hop or by bfs top-k (if true)",
 )
 @click.option(
     "--num-thetas", default=Config.num_thetas, help="Number of directions for the ECT"
