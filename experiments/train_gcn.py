@@ -88,6 +88,8 @@ def training_pipeline(**kwargs):
         **params_dict,
     )
 
+    print(f"{model.model.degree_stats.mean} \\pm {model.model.degree_stats.std_dev}")
+
     # Set callbacks
     early_stopping = pl.callbacks.EarlyStopping(
         monitor="val_loss",
@@ -234,7 +236,7 @@ def training_pipeline(**kwargs):
     if "num_embed_feat" in params_dict:
         del params_dict["num_embed_feat"]
 
-    print(f"{model.degree_stats.mean} \\pm {model.degree_stats.std_dev}")
+    print(f"degree stats: {model.model.degree_stats.mean} \\pm {model.model.degree_stats.std_dev}")
 
     return params_dict
 

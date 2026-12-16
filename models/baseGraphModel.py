@@ -11,7 +11,7 @@ from models.ECTProjections import (
     LinearProj,
     SetTransformer,
 )
-from utils.utility import ECTembedMethod, ECTtype, build_neigh_batch, maxL2_graph_norm
+from utils.utility import ECTembedMethod, ECTtype, build_neigh_batch, build_bfs_batch, maxL2_graph_norm
 from utils.stat_utils import RunningStats
 
 
@@ -53,8 +53,8 @@ class BaseGraphModel(nn.Module, ABC):
         # This may change depending on the configuration (i.e. increase if l-ECT or pe is concatenated)
         self.num_feat_1st_layer = self.in_channels
 
-        self.degree_stats = RunningStats() # keep track of graph degrees
 
+        self.degree_stats = RunningStats() # keep track of graph degrees
         # Set all the attributes passed as kwargs
         for attr, value in kwargs.items():
             setattr(self, attr, value)
@@ -183,15 +183,15 @@ class BaseGraphModel(nn.Module, ABC):
             ect_hops = self.ect_hops[i]
             if not self.use_bfs: 
                 neigh_batch = build_neigh_batch(
-                    x, e_index, ptr, kwargs.get("subgraph_info"), ect_hops
+                    x, e_index, ptr, None, ect_hops # kwargs.get("subgraph_info")
                 ).to(x.device) 
                 degrees = torch.bincount(neigh_batch.batch) 
                 assert x.shape[0] == degrees.shape[0]
                 for deg in degrees.tolist():
-                    self.degrees_stats.push(deg) # or change RunningStats.push(degrees.numpy()) # keep track of degrees
+                    self.degree_stats.push(deg) # or change RunningStats.push(degrees.numpy()) # keep track of degrees
             else:
                 neigh_batch = build_bfs_batch(
-                    x, e_index, ptr, kwargs.get("subgraph_info"), ect_hops # ect_hops = k
+                    x, e_index, ptr, None, ect_hops # ect_hops = k # kwargs.get("subgraph_info")
                 ).to(x.device)
             if self.ect_normalize_before:
                 neigh_batch.x = maxL2_graph_norm(neigh_batch.x, neigh_batch.batch)

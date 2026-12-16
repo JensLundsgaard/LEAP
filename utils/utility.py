@@ -112,8 +112,71 @@ def build_neigh_batch(x, e_index, ptr, subgraph_info=None, hops=1):
             all_subgraphs.append(Data(x=x[subset], edge_index=edge_index))
 
     return Batch.from_data_list(all_subgraphs)
-
+def get_k_bfs_subgraphs(num_nodes, edge_index, k, generator=None):
+    """
+    For every node, pick up to k nearest nodes by hop count (itself included),
+    breaking ties uniformly at random. Traversal follows source_to_target flow.
+    A node that reaches fewer than k nodes gets all of them.
+ 
+    returns:
+        neighborhoods: [num_nodes, k] node ids, column 0 is the center, -1 is padding
+        sizes: [num_nodes] number of real nodes in each row
+        sub_edge_index: [2, E_sub] induced edges, numbered for
+            x[neighborhoods[neighborhoods >= 0]]
+        edge_sub: [E_sub] which subgraph each edge belongs to
+    """
+    device = edge_index.device
+    n = num_nodes
+    src, dst = edge_index
+ 
+    adj = torch.sparse_coo_tensor(
+        edge_index, torch.ones(src.numel(), device=device), (n, n)
+    ).coalesce()
+ 
+    visited = torch.eye(n, dtype=torch.bool, device=device)
+    frontier = visited
+    # k means "not within k-1 hops"; such nodes are never needed
+    hop = torch.full((n, n), k, dtype=torch.long, device=device)
+    hop.fill_diagonal_(0)
+    for d in range(1, k):
+        reach = torch.sparse.mm(adj, frontier.float().t()).t() > 0
+        frontier = reach & ~visited
+        if not frontier.any():
+            break
+        hop[frontier] = d
+        visited |= frontier
+ 
+    sizes = visited.sum(1).clamp(max=k)
+ 
+    # noise in [0, 0.5) can never reorder two different hop levels
+    noise = torch.rand((n, n), device=device, generator=generator)
+    score = (hop + 0.5 * noise).masked_fill(~visited, float("inf"))
+    top = score.topk(min(k, n), dim=1, largest=False).indices
+    neighborhoods = torch.full((n, k), -1, dtype=torch.long, device=device)
+    neighborhoods[:, : top.size(1)] = top
+    slot = torch.arange(k, device=device).expand(n, k)
+    neighborhoods = neighborhoods.masked_fill(slot >= sizes[:, None], -1)
+ 
+    # local[i, v] = position of node v inside subgraph i, or -1
+    # column n is a dump for the padding slots
+    local = torch.full((n, n + 1), -1, dtype=torch.long, device=device)
+    local.scatter_(1, neighborhoods.masked_fill(neighborhoods < 0, n), slot)
+    local = local[:, :n]
+ 
+    member = local >= 0
+    edge_sub, eid = (member[:, src] & member[:, dst]).nonzero(as_tuple=True)
+    sub_edge_index = torch.stack([local[edge_sub, src[eid]], local[edge_sub, dst[eid]]])
+    offsets = sizes.cumsum(0) - sizes
+    sub_edge_index += offsets[edge_sub]
+    return neighborhoods, sizes, sub_edge_index, edge_sub
+ 
+ 
 def build_bfs_batch(x, e_index, ptr, subgraph_info=None, k=16, generator=None):
+    """
+    One subgraph of at most k nodes per node of x, in node order.
+    The center of subgraph i is at out.x[out.ptr[i]].
+    k is a NODE COUNT, not a hop count.
+    """
     if subgraph_info:
         data = [
             Data(x=x[info["subset"] + ptr[g]], edge_index=info["edge_index"])
@@ -123,24 +186,27 @@ def build_bfs_batch(x, e_index, ptr, subgraph_info=None, k=16, generator=None):
         return Batch.from_data_list(data)
  
     device = e_index.device
-    subsets, edges = [], []
+    subsets, counts, edges = [], [], []
     offset = 0  # position in the output node list
     for start, end in zip(ptr[:-1].tolist(), ptr[1:].tolist()):
         in_graph = (e_index[0] >= start) & (e_index[0] < end)
-        nbrs, sub_edges, _ = get_k_bfs_subgraphs(
+        nbrs, sizes, sub_edges, _ = get_k_bfs_subgraphs(
             end - start, e_index[:, in_graph] - start, k, generator
         )
-        subsets.append(nbrs.flatten() + start)
+        subset = nbrs[nbrs >= 0] + start
+        subsets.append(subset)
+        counts.append(sizes)
         edges.append(sub_edges + offset)
-        offset += nbrs.numel()
+        offset += subset.numel()
  
     subset = torch.cat(subsets)
-    num_subgraphs = subset.numel() // k
+    sizes = torch.cat(counts)
+    num_subgraphs = sizes.numel()
     return Batch(
         x=x[subset],
         edge_index=torch.cat(edges, dim=1),
-        batch=torch.arange(num_subgraphs, device=device).repeat_interleave(k),
-        ptr=torch.arange(num_subgraphs + 1, device=device) * k,
+        batch=torch.arange(num_subgraphs, device=device).repeat_interleave(sizes),
+        ptr=torch.cat([sizes.new_zeros(1), sizes.cumsum(0)]),
     )
 
 
